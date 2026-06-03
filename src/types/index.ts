@@ -15,6 +15,8 @@ export interface User {
   user_id: string;
   display_name: string;
   bio: string;
+  email?: string;
+  role?: string;
   created_at?: string;
 }
 
@@ -26,11 +28,38 @@ export interface Message {
   created_at: string;
 }
 
+export interface Comment {
+  id: string;
+  article_id: string;
+  user_id: string;
+  body: string;
+  parent_id?: string;
+  created_at?: string;
+}
+
+export interface Share {
+  id?: string;
+  article_id: string;
+  user_id: string;
+  caption: string;
+  visibility: string;
+  created_at?: string;
+}
+
 export interface SearchArticleResult {
   article_id: string;
+  articleId?: string;
   title: string;
   snippet: string;
   score: number;
+}
+
+export interface AuthSession {
+  user: User;
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_in: number;
 }
 
 export interface ChatRoom {

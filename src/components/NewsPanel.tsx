@@ -6,11 +6,13 @@ import {
   FilePlus,
   Loader2,
   MessageCircle,
+  MessageSquare,
   RefreshCw,
   Search,
+  Share2,
 } from 'lucide-react';
-import type { Article } from '../types';
-import { API_BASE, newsService } from '../services/api';
+import type { Article, Comment, User } from '../types';
+import { API_BASE, cacheArticle, getDiscussionRoomName, newsService } from '../services/api';
 
 const fallbackArticles: Article[] = [
   {
@@ -62,6 +64,7 @@ const fallbackArticles: Article[] = [
 type SourceState = 'loading' | 'online' | 'offline';
 
 interface NewsPanelProps {
+  currentUser: User;
   selectedCategory: string;
   selectedArticle: Article | null;
   onSelectArticle: (article: Article) => void;
@@ -74,37 +77,32 @@ const getStoredBookmarks = () => {
   return stored ? (JSON.parse(stored) as string[]) : [];
 };
 
-const createDraftArticle = (category: string): Article => {
-  const id = crypto.randomUUID();
-  const topic = category === 'All' ? 'Tech' : category;
-
-  return {
-    id,
-    author_id: 'web-editor',
-    title: `Field note: ${topic} update ${new Date().toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    })}`,
-    content:
-      'This quick article was published from the web client and indexed for search. Edit the backend data pipeline to replace this with a full editorial composer.',
-    category: topic,
-    tags: [topic, 'Web'],
-    discussion_room_name: `Field note ${id} Live Discussion`,
-    created_at: new Date().toISOString(),
-  };
-};
-
 export default function NewsPanel({
+  currentUser,
   selectedCategory,
   selectedArticle,
   onSelectArticle,
 }: NewsPanelProps) {
-  const [articles, setArticles] = useState<Article[]>(fallbackArticles);
+  const [articles, setArticles] = useState<Article[]>(() => [
+    ...newsService.getCachedArticles(),
+    ...fallbackArticles,
+  ]);
   const [query, setQuery] = useState('');
   const [source, setSource] = useState<SourceState>('loading');
   const [error, setError] = useState('');
   const [bookmarks, setBookmarks] = useState<string[]>(getStoredBookmarks);
   const [publishing, setPublishing] = useState(false);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [commentText, setCommentText] = useState('');
+  const [shareCaption, setShareCaption] = useState('');
+  const [detailStatus, setDetailStatus] = useState('');
+  const [draft, setDraft] = useState({
+    title: '',
+    content: '',
+    category: selectedCategory === 'All' ? 'Tech' : selectedCategory,
+    tags: '',
+  });
 
   useEffect(() => {
     localStorage.setItem(bookmarkKey, JSON.stringify(bookmarks));
@@ -126,16 +124,21 @@ export default function NewsPanel({
         if (controller.signal.aborted) return;
 
         if (remoteArticles.length > 0) {
-          setArticles(remoteArticles);
+          const cached = newsService.getCachedArticles();
+          setArticles([
+            ...cached.filter((cachedArticle) =>
+              remoteArticles.every((remoteArticle) => remoteArticle.id !== cachedArticle.id),
+            ),
+            ...remoteArticles,
+          ]);
           setSource('online');
-          onSelectArticle(remoteArticles[0]);
         } else {
-          setArticles(fallbackArticles);
-          setSource('offline');
+          setArticles([...newsService.getCachedArticles(), ...fallbackArticles]);
+          setSource('online');
         }
       } catch (err) {
         if (controller.signal.aborted) return;
-        setArticles(fallbackArticles);
+        setArticles([...newsService.getCachedArticles(), ...fallbackArticles]);
         setSource('offline');
         setError(err instanceof Error ? err.message : 'Backend is not reachable.');
       }
@@ -146,7 +149,7 @@ export default function NewsPanel({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, selectedCategory, onSelectArticle]);
+  }, [query, selectedCategory]);
 
   const visibleArticles = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -181,30 +184,116 @@ export default function NewsPanel({
     );
   };
 
-  const publishQuickArticle = async () => {
-    const draft = createDraftArticle(selectedCategory);
+  const publishArticle = async () => {
+    const title = draft.title.trim();
+    const content = draft.content.trim();
+    const category = draft.category.trim() || 'General';
+    const tags = draft.tags
+      .split(',')
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    if (!title || !content || !category) return;
+
+    const article: Article = {
+      id: crypto.randomUUID(),
+      author_id: currentUser.user_id,
+      title,
+      content,
+      category,
+      tags,
+      discussion_room_name: getDiscussionRoomName(title),
+      created_at: new Date().toISOString(),
+    };
+
     setPublishing(true);
     try {
-      const response = await newsService.publishArticle(draft);
+      const response = await newsService.publishArticle(article);
       const published = {
-        ...draft,
-        discussion_room_name: response.data.discussion_room_name || draft.discussion_room_name,
+        ...article,
+        discussion_room_name:
+          response.data.discussion_room_name ||
+          response.data.discussionRoomName ||
+          article.discussion_room_name,
       };
-      await newsService.indexArticle(published).catch(() => undefined);
+      await newsService.indexArticle(published);
+      cacheArticle(published);
       setArticles((current) => [published, ...current.filter((article) => article.id !== published.id)]);
       onSelectArticle(published);
       setSource('online');
+      setDraft({
+        title: '',
+        content: '',
+        category: selectedCategory === 'All' ? 'Tech' : selectedCategory,
+        tags: '',
+      });
+      setComposerOpen(false);
     } catch (err) {
-      setArticles((current) => [draft, ...current]);
-      onSelectArticle(draft);
+      cacheArticle(article);
+      setArticles((current) => [article, ...current.filter((item) => item.id !== article.id)]);
+      onSelectArticle(article);
       setSource('offline');
-      setError(err instanceof Error ? err.message : 'Published locally because backend is unavailable.');
+      setError(err instanceof Error ? err.message : 'Article saved locally because backend rejected the request.');
     } finally {
       setPublishing(false);
     }
   };
 
   const activeArticle = selectedArticle || visibleArticles[0] || null;
+
+  useEffect(() => {
+    if (!activeArticle) {
+      return;
+    }
+
+    let active = true;
+    newsService
+      .getComments(activeArticle.id)
+      .then((items) => {
+        if (active) setComments(items);
+      })
+      .catch(() => {
+        if (active) setComments([]);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeArticle]);
+
+  const submitComment = async () => {
+    if (!activeArticle || !commentText.trim()) return;
+    const body = commentText.trim();
+    setCommentText('');
+    setDetailStatus('');
+
+    try {
+      const response = await newsService.createComment(activeArticle.id, currentUser.user_id, body);
+      setComments((current) => [
+        response.data || {
+          id: crypto.randomUUID(),
+          article_id: activeArticle.id,
+          user_id: currentUser.user_id,
+          body,
+          created_at: new Date().toISOString(),
+        },
+        ...current,
+      ]);
+    } catch (error) {
+      setDetailStatus(error instanceof Error ? error.message : 'Comment failed.');
+    }
+  };
+
+  const shareCurrentArticle = async () => {
+    if (!activeArticle || !shareCaption.trim()) return;
+    setDetailStatus('');
+    try {
+      await newsService.shareArticle(activeArticle.id, currentUser.user_id, shareCaption.trim());
+      setShareCaption('');
+      setDetailStatus('Article shared to your profile.');
+    } catch (error) {
+      setDetailStatus(error instanceof Error ? error.message : 'Share failed.');
+    }
+  };
 
   return (
     <section className="news-panel" aria-label="News reader">
@@ -235,13 +324,51 @@ export default function NewsPanel({
           <button
             className="icon-command"
             type="button"
-            onClick={publishQuickArticle}
+            onClick={() => setComposerOpen((value) => !value)}
             disabled={publishing}
-            title="Publish a quick sample article"
+            title="Write an article"
           >
-            {publishing ? <Loader2 size={18} className="spin" /> : <FilePlus size={18} />}
+            <FilePlus size={18} />
           </button>
         </div>
+
+        {composerOpen && (
+          <form
+            className="article-composer"
+            onSubmit={(event) => {
+              event.preventDefault();
+              publishArticle();
+            }}
+          >
+            <input
+              value={draft.title}
+              onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))}
+              placeholder="Article title"
+            />
+            <textarea
+              value={draft.content}
+              onChange={(event) => setDraft((current) => ({ ...current, content: event.target.value }))}
+              placeholder="Write the article content"
+              rows={5}
+            />
+            <div className="form-grid two">
+              <input
+                value={draft.category}
+                onChange={(event) => setDraft((current) => ({ ...current, category: event.target.value }))}
+                placeholder="Category"
+              />
+              <input
+                value={draft.tags}
+                onChange={(event) => setDraft((current) => ({ ...current, tags: event.target.value }))}
+                placeholder="Tags, comma separated"
+              />
+            </div>
+            <button type="submit" disabled={publishing || !draft.title.trim() || !draft.content.trim()}>
+              {publishing ? <Loader2 size={18} className="spin" /> : <FilePlus size={18} />}
+              Publish and open room
+            </button>
+          </form>
+        )}
 
         {error && <p className="api-note">Backend: {error}</p>}
 
@@ -319,6 +446,69 @@ export default function NewsPanel({
                 <MessageCircle size={18} aria-hidden="true" />
                 <span>{activeArticle.discussion_room_name}</span>
               </div>
+
+              <section className="detail-actions" aria-label="Article actions">
+                <form
+                  className="comment-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    submitComment();
+                  }}
+                >
+                  <label>
+                    <MessageSquare size={16} aria-hidden="true" />
+                    <input
+                      value={commentText}
+                      onChange={(event) => setCommentText(event.target.value)}
+                      placeholder="Write a comment"
+                    />
+                  </label>
+                  <button type="submit" disabled={!commentText.trim()}>
+                    Send
+                  </button>
+                </form>
+
+                <form
+                  className="comment-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    shareCurrentArticle();
+                  }}
+                >
+                  <label>
+                    <Share2 size={16} aria-hidden="true" />
+                    <input
+                      value={shareCaption}
+                      onChange={(event) => setShareCaption(event.target.value)}
+                      placeholder="Share with a caption"
+                    />
+                  </label>
+                  <button type="submit" disabled={!shareCaption.trim()}>
+                    Share
+                  </button>
+                </form>
+
+                {detailStatus && <p className="detail-status">{detailStatus}</p>}
+
+                <div className="comment-list">
+                  {comments.slice(0, 8).map((comment) => (
+                    <article key={comment.id} className="comment-item">
+                      <div>
+                        <strong>{comment.user_id}</strong>
+                        {comment.created_at && (
+                          <time>
+                            {new Date(comment.created_at).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </time>
+                        )}
+                      </div>
+                      <p>{comment.body}</p>
+                    </article>
+                  ))}
+                </div>
+              </section>
             </div>
           </>
         ) : (
