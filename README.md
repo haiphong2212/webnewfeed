@@ -43,7 +43,9 @@ Recommended production routing for `https://web.newfeed.site`:
 
 - `/` serves the built frontend from `dist/`
 - `/api/*` proxies to `api-gateway:8000` and strips `/api`
-- `/ws/*` proxies to `chat-service:8006`
+- WebSocket points directly to your production chat domain, for example `wss://chat.newfeed.site`
+
+For Vercel, `vercel.json` rewrites `/api/*` to `https://api.newfeed.site/*`. Change that destination to your real API gateway domain before deployment.
 
 ## Development
 
